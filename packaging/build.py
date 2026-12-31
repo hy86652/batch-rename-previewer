@@ -49,7 +49,8 @@ def main() -> None:
     name = f"BatchRenamePreviewer-{__version__}-windows-x64"
     archive = Path(shutil.make_archive(str(ROOT / "dist" / name), "zip", APP.parent, APP.name))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n", encoding="ascii")
+    checksum = f"{digest}  {archive.name}\n".encode("ascii")
+    archive.with_suffix(".zip.sha256").write_bytes(checksum)
     print(f"{archive}  {archive.stat().st_size / 1e6:.1f} MB\nSHA-256 {digest}")
 
 

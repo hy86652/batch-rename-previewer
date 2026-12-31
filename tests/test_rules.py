@@ -12,6 +12,7 @@ from rename_previewer.core.rules import (
     ChangeCase,
     DateSource,
     Position,
+    RemoveBrackets,
     RemoveChars,
     ReplaceText,
     RuleContext,
@@ -19,6 +20,7 @@ from rename_previewer.core.rules import (
     Scope,
     SetName,
     apply_rules,
+    needs_taken_time,
 )
 
 MOMENT = datetime(2026, 3, 5, 7, 8, 9)
@@ -168,3 +170,31 @@ def test_name_key():
 def test_natural_order():
     names = ["图10.jpg", "图2.jpg", "图1.jpg", "1.jpg", "a"]
     assert sorted(names, key=natural_key) == ["1.jpg", "a", "图1.jpg", "图2.jpg", "图10.jpg"]
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("照片 (1)", "照片"),
+        ("报告（终稿）【2】", "报告"),
+        ("[字幕组] 第1集 [1080p]", "第1集"),
+        ("a (b (c) d) e", "a e"),
+        ("混用（1)", "混用"),
+        ("没有括号", "没有括号"),
+        ("只有一半 (1", "只有一半 (1"),
+        (" 开头空格不动", " 开头空格不动"),
+        ("(1)", ""),
+    ],
+)
+def test_remove_brackets(before, after):
+    assert RemoveBrackets().transform(before, RuleContext()) == after
+
+
+def test_date_taken():
+    rule = AddDate(source=DateSource.TAKEN)
+    ctx = RuleContext(taken=datetime(2024, 5, 1), modified=datetime(2026, 1, 1))
+    assert rule.transform("a", ctx) == "2024-05-01_a"
+    with pytest.raises(RuleError, match="拍摄时间"):
+        rule.transform("a", RuleContext(modified=datetime(2026, 1, 1)))
+    assert needs_taken_time([rule])
+    assert not needs_taken_time([AddDate(), AddDate(source=DateSource.TAKEN, enabled=False)])

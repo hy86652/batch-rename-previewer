@@ -19,17 +19,19 @@ from ..core.rules import (
     AddText,
     ChangeCase,
     Position,
+    RemoveBrackets,
+    RemoveChars,
     ReplaceText,
     Rule,
     SetName,
 )
 from ..core.scanner import SortMode
 from ..i18n import t, tr
-from .fields import CASES, POSITIONS, SORTS, SOURCES, date_formats
+from .fields import CASES, POSITIONS, REMOVALS, SORTS, SOURCES, date_formats
 from .theme import bind
 from .widgets import Combo, Segments, Spin, field, line_edit, on_change, read
 
-TASKS = ("name", "text", "replace", "number", "date", "case")
+TASKS = ("name", "text", "replace", "remove", "number", "date", "case")
 
 
 class SimplePanel(QFrame):
@@ -52,6 +54,11 @@ class SimplePanel(QFrame):
                 "find": line_edit(),
                 "replacement": line_edit(placeholder="field.replacement_empty"),
             },
+            "remove": {
+                "removal": Combo(REMOVALS),
+                "removed_text": line_edit(placeholder="field.removed_example"),
+                "count": Spin(1, 255, 1),
+            },
             "number": {
                 "position": Segments(POSITIONS),
                 "first_number": Spin(0, 99_999_999, 1),
@@ -66,6 +73,7 @@ class SimplePanel(QFrame):
         }
         self.tasks = Segments([(t(f"task.{task}"), task) for task in TASKS])
         bind(self.tasks, lambda: self.tasks.setAccessibleName(tr("task.label")))
+        self._boxes: dict[QWidget, QWidget] = {}  # 控件 → 连同小标题的整块
         self.pages = QStackedWidget()
         for task in TASKS:
             self.pages.addWidget(self._build_page(self.inputs[task]))
@@ -77,25 +85,36 @@ class SimplePanel(QFrame):
         layout.addWidget(self.tasks, 0, Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self.pages)
         self.tasks.changed.connect(self._task_changed)
+        self.inputs["remove"]["removal"].changed.connect(self._removal_changed)
+        self._removal_changed()
 
     def _build_page(self, inputs: dict[str, QWidget]) -> QWidget:
         page = QWidget()
         layout = QHBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(14)
-        stretches = False
         for name, widget in inputs.items():
             text = isinstance(widget, QLineEdit)
-            stretches |= text
             if isinstance(widget, Spin):
                 widget.setFixedWidth(90)
             elif isinstance(widget, Combo):
                 widget.setMinimumWidth(170)
-            layout.addLayout(field(f"field.{name}", widget), 1 if text else 0)
+            box = QWidget()
+            box.setLayout(field(f"field.{name}", widget))
+            box.layout().setContentsMargins(0, 0, 0, 0)
+            self._boxes[widget] = box
+            layout.addWidget(box, 1 if text else 0)
             on_change(widget, self.changed.emit)
-        if not stretches:
-            layout.addStretch(1)
+        layout.addStretch(0)  # 没有文字框时把控件推到左边
         return page
+
+    def _removal_changed(self) -> None:
+        """只显示用得上的那个输入框。"""
+        inputs = self.inputs["remove"]
+        removal = inputs["removal"].value()
+        self._boxes[inputs["removed_text"]].setVisible(removal == "text")
+        self._boxes[inputs["count"]].setVisible(removal in ("start", "end"))
+        self.focus_first()
 
     def _task_changed(self) -> None:
         self.pages.setCurrentIndex(TASKS.index(self.tasks.value()))
@@ -104,9 +123,10 @@ class SimplePanel(QFrame):
 
     def focus_first(self) -> None:
         """选好要做什么之后就能直接打字。"""
-        first = next(iter(self.inputs[self.tasks.value()].values()))
-        if isinstance(first, QLineEdit) and self.isVisible():
-            first.setFocus()
+        for widget in self.inputs[self.tasks.value()].values():
+            if isinstance(widget, QLineEdit) and widget.isVisible():
+                widget.setFocus()
+                return
 
     def _values(self) -> dict:
         return {name: read(widget) for name, widget in self.inputs[self.tasks.value()].items()}
@@ -132,6 +152,14 @@ class SimplePanel(QFrame):
                 return [AddText(text=v["text"], position=v["position"])]
             case "replace" if v["find"]:
                 return [ReplaceText(find=v["find"], replacement=v["replacement"])]
+            case "remove":
+                match v["removal"]:
+                    case "text" if v["removed_text"]:
+                        return [ReplaceText(find=v["removed_text"])]
+                    case "start" | "end":
+                        return [RemoveChars(count=v["count"], position=Position(v["removal"]))]
+                    case "brackets":
+                        return [RemoveBrackets()]
             case "number":
                 return [AddNumber(start=v["first_number"], digits=digits, position=v["position"])]
             case "date":

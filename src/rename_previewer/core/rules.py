@@ -33,6 +33,7 @@ class CaseStyle(StrEnum):
 
 class DateSource(StrEnum):
     MODIFIED = "modified"
+    TAKEN = "taken"
     NOW = "now"
 
 
@@ -61,6 +62,7 @@ class RuleContext:
     index: int = 0  # 在整批中的顺序，从 0 开始
     folder_index: int = 0  # 在所在文件夹中的顺序，从 0 开始
     modified: datetime | None = None
+    taken: datetime | None = None  # 照片的拍摄时间
     now: datetime | None = None
 
 
@@ -130,6 +132,25 @@ class RemoveChars(Rule):
         return None if self.count > 0 else t("hint.remove_chars")
 
 
+# 半角与全角混用很常见，所以左右不要求一致
+_BRACKETS = re.compile(r"\s*(?:[(（][^()（）]*[)）]|[\[【][^\[\]【】]*[\]】])")
+
+
+@dataclass(frozen=True, kw_only=True)
+class RemoveBrackets(Rule):
+    """删掉括号和里面的内容，如“照片 (1)”变成“照片”。"""
+
+    title: ClassVar[Text] = t("rule.remove_brackets")
+
+    def transform(self, text: str, ctx: RuleContext) -> str:
+        count = 1
+        while count:  # 括号里还有括号时，从里往外逐层删除
+            text, count = _BRACKETS.subn("", text)
+            if count:
+                text = text.strip()
+        return text
+
+
 @dataclass(frozen=True, kw_only=True)
 class ReplaceText(Rule):
     title: ClassVar[Text] = t("rule.replace_text")
@@ -197,9 +218,10 @@ class AddDate(Rule):
     position: Position = Position.START
 
     def transform(self, text: str, ctx: RuleContext) -> str:
-        moment = ctx.modified if self.source == DateSource.MODIFIED else ctx.now
+        moment = getattr(ctx, self.source.value)
         if moment is None:
-            raise RuleError(t("plan.no_modified_time"))
+            taken = self.source == DateSource.TAKEN
+            raise RuleError(t("plan.no_taken_time" if taken else "plan.no_modified_time"))
         stamp = DATE_FORMATS[self.format](moment)
         if self.position == Position.START:
             return f"{stamp}{self.separator}{text}"
@@ -210,6 +232,7 @@ RULE_TYPES: tuple[type[Rule], ...] = (
     SetName,
     AddText,
     RemoveChars,
+    RemoveBrackets,
     ReplaceText,
     AddNumber,
     ChangeCase,
@@ -224,6 +247,15 @@ def presets() -> tuple[tuple[Text, Rule], ...]:
         (t("preset.number"), AddNumber()),
         (t("preset.lower"), ChangeCase(style=CaseStyle.LOWER)),
         (t("preset.date"), AddDate()),
+        (t("preset.taken"), AddDate(source=DateSource.TAKEN)),
+        (t("preset.brackets"), RemoveBrackets()),
+    )
+
+
+def needs_taken_time(rules: Iterable[Rule]) -> bool:
+    return any(
+        rule.enabled and isinstance(rule, AddDate) and rule.source == DateSource.TAKEN
+        for rule in rules
     )
 
 

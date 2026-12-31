@@ -1,21 +1,30 @@
-# 更新记录
+# Changelog
 
-格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - 未发布
+## [0.2.0] - 2026-12-30
 
-首个版本。
+### Added
 
-### 新增
+- Edit a single new name by double-clicking it, choosing the pencil, or pressing F2. Tab moves to the next name.
+- **Number duplicates** adds (2), (3), and so on when several files would get the same name.
+- **Remove** in Simple mode: specific text, the first or last characters, or brackets and their contents. Advanced mode has a matching **Remove brackets** rule.
+- **Date taken** for photos (JPEG, HEIC, AVIF, TIFF, and several camera raw formats).
+- Save a set of rules as a preset in Advanced mode.
+- Text that will be removed is struck through in the current name.
 
-- 拖入或选择文件、文件夹，也可以混合使用。可选包含子文件夹。
-- 简单模式：统一命名、添加文字、替换文字、添加编号、添加日期、更改大小写，每次做一件事。
-- 进阶模式：七种可组合、可调整顺序的规则，常用示例，按扩展名或关键词筛选，按名称或修改时间排序。
-- 即时预览，标出新名称中改动的部分，并检查空名称、非法字符、重名、与已有文件冲突、大小写冲突和路径过长。
-- 显示进度，可以中途停止，逐个报告成功、跳过或失败。
-- 撤销最近一次改名，撤销前先预览并检查冲突。
-- 会改变扩展名或位于系统文件夹时，改名前再确认一次。
-- 程序意外中断后，下次打开时说明进度，并可恢复停在临时名称上的文件。
-- 导出预览或结果为 CSV。
-- 中文和英文界面，可以随时切换。
-- 跟随系统的浅色和深色外观。
+## [0.1.0] - Not released separately
+
+### Added
+
+- Open files, folders, or a mix by dragging or choosing them, with optional subfolders.
+- Simple mode: set a new name, add or replace text, add numbers or dates, and change case, one thing at a time.
+- Advanced mode: seven rules that combine in any order, examples, filters by extension or name, and sorting by name or date modified.
+- A live preview that highlights changes and checks for empty names, invalid characters, duplicates, conflicts with existing files, names that differ only in capitalization, and long paths.
+- Progress with a way to stop, and a result for every file.
+- Undo for the last rename, with its own preview and conflict check.
+- A confirmation before changing extensions or renaming in system folders.
+- Recovery after an unexpected interruption.
+- CSV export of the preview or results.
+- English and Simplified Chinese, switchable at any time.
+- Light and dark appearance that follows Windows.

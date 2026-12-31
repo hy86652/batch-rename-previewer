@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from enum import IntEnum
@@ -12,6 +13,7 @@ from PySide6.QtCore import QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -39,8 +41,18 @@ from ..core.executor import (
 )
 from ..core.export import write_csv
 from ..core.history import HistoryStore, Record
+from ..core.photo import taken_time
 from ..core.planner import Plan, PlanItem, Status, build_plan, location_warning
-from ..core.scanner import FilterMode, ScanCancelled, ScanResult, scan, select_entries
+from ..core.recipes import RecipeStore
+from ..core.rules import needs_taken_time
+from ..core.scanner import (
+    FileEntry,
+    FilterMode,
+    ScanCancelled,
+    ScanResult,
+    scan,
+    select_entries,
+)
 from ..i18n import Text, t, tr
 from ..settings import Settings
 from . import theme
@@ -65,6 +77,7 @@ from .widgets import (
 )
 
 REFRESH_DELAY_MS = 80
+BUSY_DELAY_S = 0.3  # 很快就能读完时不闪现进度页
 
 
 class Page(IntEnum):
@@ -84,6 +97,9 @@ class MainWindow(QMainWindow):
         self.plan = Plan()
         self.result: BatchResult | None = None
         self.excluded: set[tuple[str, str]] = set()
+        self.manual: dict[tuple[str, str], str] = {}  # 用户亲手输入的新名称
+        self._just_edited: tuple[str, str] | None = None
+        self._taken: dict[tuple[str, str], datetime | None] = {}  # 已读过的拍摄时间
         self._scan_task: Task | None = None
         self._run_task: Task | None = None
         self._close_when_done = False
@@ -114,9 +130,10 @@ class MainWindow(QMainWindow):
 
         self.simple = SimplePanel()
         self.simple.changed.connect(self._inputs_changed)
-        self.rules = RulePanel()
+        self.rules = RulePanel(RecipeStore(self.store.folder.parent / "recipes.json"))
         self.rules.setFixedWidth(340)
         self.rules.changed.connect(self._inputs_changed)
+        self.rules.notice.connect(self.message_bar.show_message)
 
         self.filter_bar = self._build_filters()
         card = QFrame()
@@ -337,6 +354,8 @@ class MainWindow(QMainWindow):
         self.table.detail.hide()
         self.table.items.check_changed.connect(lambda item, on: self._set_checked([item], on))
         self.table.check_requested.connect(self._set_checked)
+        self.table.items.name_edited.connect(self._name_edited)
+        self.table.reset_requested.connect(self._reset_names)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
@@ -348,12 +367,15 @@ class MainWindow(QMainWindow):
         self.summary = label(style="muted")
         self.problems = ProblemLabel()
         self.problem_toggle = button("summary.only_problems", self._toggle_problems, "link")
+        self.number_clashes = checkbox("summary.number_clashes")
+        self.number_clashes.toggled.connect(self._inputs_changed)
         self.run_button = button("action.rename_none", self.rename, "primary")
         layout = QHBoxLayout()
         layout.setSpacing(10)
         layout.addWidget(self.summary)
         layout.addWidget(self.problems)
         layout.addWidget(self.problem_toggle)
+        layout.addWidget(self.number_clashes)
         layout.addStretch(1)
         layout.addWidget(self.run_button)
         return layout
@@ -514,6 +536,9 @@ class MainWindow(QMainWindow):
         only = self.table.items.only_problems
         self.problem_toggle.setVisible(showing and (bool(problems) or only))
         self.problem_toggle.setText(tr("summary.show_all" if only else "summary.only_problems"))
+        self.number_clashes.setVisible(
+            showing and (self.plan.clashes > 0 or self.number_clashes.isChecked())
+        )
 
     def _toggle_problems(self) -> None:
         self.table.items.set_only_problems(not self.table.items.only_problems)
@@ -549,12 +574,18 @@ class MainWindow(QMainWindow):
         if self._renaming or not paths:
             return
         self.excluded.clear()
-        self.recursive.blockSignals(True)
-        self.recursive.setChecked(False)
-        self.recursive.blockSignals(False)
+        self.manual.clear()
+        self._uncheck(self.recursive)
+        self._uncheck(self.number_clashes)
         self.sources = list(dict.fromkeys(map(os.path.abspath, paths)))
         self._show_mode()
         self.reload()
+
+    @staticmethod
+    def _uncheck(box: QCheckBox) -> None:
+        box.blockSignals(True)
+        box.setChecked(False)
+        box.blockSignals(False)
 
     def _recursive_changed(self) -> None:
         self.reload()
@@ -566,6 +597,7 @@ class MainWindow(QMainWindow):
         self._refresh_timer.stop()
         self.result = None
         self.plan = Plan()
+        self._taken.clear()
         self.warning_bar.clear()
         self.message_bar.clear()
         sources, recursive = list(self.sources), self.recursive.isChecked()
@@ -618,13 +650,66 @@ class MainWindow(QMainWindow):
         self._scan_task = None
         self.scan = None
         if isinstance(error, ScanCancelled):
-            self._show_message(
-                t("cancelled.title"), t("cancelled.text"), "more.reload", self.reload
-            )
+            self._show_stopped()
         else:
             reason = explain(error) if isinstance(error, OSError) else str(error)
             self._show_message(t("failed.title"), reason, "open.folder", self.choose_folder)
         self._update_actions()
+
+    def _show_stopped(self) -> None:
+        self._show_message(t("cancelled.title"), t("cancelled.text"), "more.reload", self.reload)
+
+    def _read_taken_times(self, entries: Sequence[FileEntry]) -> None:
+        """拍摄时间要逐个打开照片才能读到，所以用到时才读，并放在后台。"""
+
+        def work(task: Task) -> dict[tuple[str, str], datetime | None]:
+            found = {}
+            for done, entry in enumerate(entries, 1):
+                if task.isInterruptionRequested():
+                    raise ScanCancelled
+                found[entry.key] = taken_time(entry.folder, entry.name)
+                task.report(done, len(entries))
+            return found
+
+        task = Task(work, self)
+        self._scan_task = task
+        started = time.monotonic()
+
+        def progressed(done: int, total: int) -> None:
+            if task is not self._scan_task or time.monotonic() - started < BUSY_DELAY_S:
+                return
+            if self.pages.currentIndex() != Page.BUSY:
+                self._show_busy(str)
+            self.busy_bar.setRange(0, total)
+            self.busy_bar.setValue(done)
+            self._busy_text = lambda: tr(
+                "busy.progress", text=t("busy.photos"), done=done, total=total
+            )
+            self.busy_label.setText(self._busy_text())
+            self._update_summary()
+
+        def succeeded(found: dict) -> None:
+            if task is self._scan_task:
+                self._scan_task = None
+                self._taken.update(found)
+                self.refresh_preview()
+
+        def failed(error: Exception) -> None:
+            if task is not self._scan_task:
+                return
+            self._scan_task = None
+            if isinstance(error, ScanCancelled):
+                self._show_stopped()
+            else:
+                self._show_message(t("failed.title"), str(error), "more.reload", self.reload)
+            self._update_actions()
+
+        task.progressed.connect(progressed)
+        task.succeeded.connect(succeeded)
+        task.failed.connect(failed)
+        task.finished.connect(task.deleteLater)
+        self._update_actions()
+        task.start()
 
     # ---- 预览 ----
 
@@ -648,7 +733,7 @@ class MainWindow(QMainWindow):
         if self.result is not None:
             self.reload()  # 看完结果直接接着改，不需要先退出结果
         elif self.scan is not None and not self._scanning:
-            self._refresh_timer.start()
+            self._refresh_timer.start(REFRESH_DELAY_MS)
         self._update_actions()
 
     def refresh_preview(self) -> None:
@@ -666,7 +751,20 @@ class MainWindow(QMainWindow):
         )
         included = sum(entry.key not in self.excluded for entry in entries)
         rules = self.rules.rules() if self.advanced else self.simple.rules(included)
-        self.plan = build_plan(entries, rules, self.scan.occupied, self.excluded)
+        if needs_taken_time(rules) and (
+            unread := [entry for entry in entries if entry.key not in self._taken]
+        ):
+            self._read_taken_times(unread)  # 读完后会再回到这里
+            return
+        self.plan = build_plan(
+            entries,
+            rules,
+            self.scan.occupied,
+            self.excluded,
+            manual=self.manual,
+            taken=self._taken,
+            number_clashes=self.number_clashes.isChecked(),
+        )
         idle = not any(rule.enabled and not rule.hint() for rule in rules)
         if entries:
             if not self.plan.count(Status.BLOCKED):
@@ -680,6 +778,7 @@ class MainWindow(QMainWindow):
             )
             self.table.show_folders(len({e.folder for e in entries}) > 1)
             self.pages.setCurrentIndex(Page.TABLE)
+            self._check_edited()
         elif any(hidden or not e.hidden for e in self.scan.entries):
             self._show_message(
                 t("filtered.title"),
@@ -702,6 +801,15 @@ class MainWindow(QMainWindow):
             self._show_message(t("none.title"), t("none.text"), "open.folder", self.choose_folder)
         self._update_actions()
 
+    def _check_edited(self) -> None:
+        """刚输入的名称有问题时，取消正在按下的改名按钮，让用户先看到。"""
+        key, self._just_edited = self._just_edited, None
+        if key and any(
+            item.status == Status.BLOCKED and (item.folder, item.old_name) == key
+            for item in self.plan.items
+        ):
+            self.run_button.setDown(False)
+
     def _show_hidden(self) -> None:
         self.hidden_files.setChecked(True)
         self.mode.set_value("advanced")
@@ -711,9 +819,27 @@ class MainWindow(QMainWindow):
         self.excluded = self.excluded - keys if checked else self.excluded | keys
         self._inputs_changed()
 
+    def _name_edited(self, item: PlanItem, text: str) -> None:
+        key = item.folder, item.old_name
+        text = text.strip()
+        if not text:
+            self.manual.pop(key, None)  # 清空就是交还给规则决定
+        elif text != item.new_name:
+            self.manual[key] = text
+        self._just_edited = key
+        # 马上更新，但不停用改名按钮：点按钮本身就会结束输入，停用会让这一下点空
+        self._refresh_timer.start(0)
+
+    def _reset_names(self, items: Sequence[PlanItem]) -> None:
+        for item in items:
+            self.manual.pop((item.folder, item.old_name), None)
+        self._inputs_changed()
+
     # ---- 改名与撤销 ----
 
     def rename(self) -> None:
+        if self.table.finish_editing():
+            return  # 先看到刚输入的名称有没有问题，再决定
         if self._refresh_timer.isActive() or not self.run_button.isEnabled():
             return
         if self.result is not None or self.pages.currentIndex() != Page.TABLE:
@@ -816,6 +942,7 @@ class MainWindow(QMainWindow):
         self.table.scrollToTop()
         self.pages.setCurrentIndex(Page.TABLE)
         if success and not undo:
+            self._uncheck(self.number_clashes)
             self.simple.clear_text()
             self.rules.disable_all()
         self._update_actions()
@@ -828,6 +955,8 @@ class MainWindow(QMainWindow):
             for item in result.items
             if item.outcome == Outcome.SUCCESS
         }
+        # 旧名称可能已经属于另一个文件，不能再套用之前的输入
+        self.manual = {k: v for k, v in self.manual.items() if os.path.join(*k) not in renamed}
         self.sources = [renamed.get(path, path) for path in self.sources]
 
     def _run_failed(self, error: Exception) -> None:

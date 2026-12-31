@@ -37,6 +37,7 @@ class PlanItem:
     status: Status
     message: Text | str = ""
     extension_changed: bool = False
+    manual: bool = False  # 新名称是用户亲手输入的，不由规则决定
 
     @property
     def move(self) -> Move:
@@ -53,6 +54,16 @@ class Plan:
     @property
     def ready(self) -> list[PlanItem]:
         return [item for item in self.items if item.status == Status.READY]
+
+    @property
+    def clashes(self) -> int:
+        """因为重名而改不成的文件数。加上序号就能解决。"""
+        return sum(
+            isinstance(item.message, Text) and item.message.key in _CLASHES for item in self.items
+        )
+
+
+_CLASHES = {"plan.occupied", "plan.occupied_case", "plan.duplicate", "plan.duplicate_case"}
 
 
 def find_conflicts(
@@ -127,7 +138,13 @@ def build_plan(
     occupied: Mapping[str, Collection[str]],
     excluded: Collection[tuple[str, str]] = (),
     now: datetime | None = None,
+    *,
+    manual: Mapping[tuple[str, str], str] | None = None,
+    taken: Mapping[tuple[str, str], datetime | None] | None = None,
+    number_clashes: bool = False,
 ) -> Plan:
+    """manual 是用户亲手输入的新名称，优先于规则；number_clashes 表示重名时自动加 (2)、(3)。"""
+    manual, taken = manual or {}, taken or {}
     rules = [rule for rule in rules if rule.enabled]
     now = now or datetime.now()
     plan = Plan()
@@ -140,11 +157,24 @@ def build_plan(
             item.status = Status.EXCLUDED
             item.message = t("plan.excluded")
             continue
-        ctx = RuleContext(index, folder_counts[entry.folder], _modified_time(entry), now)
+        ctx = RuleContext(
+            index=index,
+            folder_index=folder_counts[entry.folder],
+            modified=_modified_time(entry),
+            taken=taken.get(entry.key),
+            now=now,
+        )
         index += 1
         folder_counts[entry.folder] += 1
-        _apply_to_item(item, rules, ctx)
+        if entry.key in manual:
+            item.manual = True
+            name = manual[entry.key]
+            _set_new_name(item, name, split_name(name)[0])
+        else:
+            _apply_to_item(item, rules, ctx)
 
+    if number_clashes:
+        _number_clashes(plan, occupied)
     moves = {i: item.move for i, item in enumerate(plan.items) if item.status == Status.READY}
     for i, reason in find_conflicts(moves, occupied).items():
         plan.items[i].status = Status.BLOCKED
@@ -158,9 +188,14 @@ def _apply_to_item(item: PlanItem, rules: Sequence[Rule], ctx: RuleContext) -> N
     except RuleError as error:
         item.status, item.message = Status.BLOCKED, error.args[0]
         return
-    item.new_name = stem + ext
+    _set_new_name(item, stem + ext, stem)
+
+
+def _set_new_name(item: PlanItem, name: str, stem: str) -> None:
+    """填入新名称，并判断它本身能不能用（不考虑与其他文件的冲突）。"""
+    item.new_name, item.message, item.extension_changed = name, "", False
     if item.new_name == item.old_name:
-        item.message = t("plan.unchanged")
+        item.status, item.message = Status.UNCHANGED, t("plan.unchanged")
         return
 
     old_ext = split_name(item.old_name)[1]
@@ -180,6 +215,28 @@ def _apply_to_item(item: PlanItem, rules: Sequence[Rule], ctx: RuleContext) -> N
     if split_name(item.new_name)[1].lower() != old_ext.lower():
         item.extension_changed = True
         item.message = t("plan.extension")
+
+
+def _number_clashes(plan: Plan, occupied: Mapping[str, Collection[str]]) -> None:
+    """重名的文件从第二个起加上 (2)、(3)……。之后仍会照常检查冲突。"""
+    by_folder: defaultdict[str, list[PlanItem]] = defaultdict(list)
+    for item in plan.ready:
+        by_folder[item.folder].append(item)
+    for folder, items in by_folder.items():
+        leaving = {item.old_name for item in items}
+        used = {name_key(name) for name in occupied.get(folder, ()) if name not in leaving}
+        wanted = {name_key(item.new_name) for item in items}
+        numbers: defaultdict[str, int] = defaultdict(lambda: 2)
+        for item in sorted(items, key=lambda item: not item.manual):  # 亲手输入的优先保持原样
+            wish = key = name_key(item.new_name)
+            stem, ext = split_name(item.new_name)
+            while key in used or (key != wish and key in wanted):
+                name = f"{stem} ({numbers[wish]}){ext}"
+                numbers[wish] += 1
+                key = name_key(name)
+            if key != wish:
+                _set_new_name(item, name, stem)
+            used.add(key)
 
 
 def location_warning(folder: str) -> Text | None:

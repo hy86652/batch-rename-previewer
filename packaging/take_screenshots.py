@@ -65,6 +65,11 @@ def main() -> None:
         window.load([str(CHINESE[0])])
         settle()
         window.simple.inputs["name"]["name"].setText("旅行")
+        settle()
+        window.table.edit_name(2)
+        shoot("zh-edit")
+        window.table.setFocus()
+        settle()
         shoot("zh-simple")
 
         def combine_rules() -> None:
@@ -93,6 +98,10 @@ def main() -> None:
         window.simple.reset()
         window.simple.inputs["name"]["name"].setText("Trip")
         shoot("en-simple-dark")
+        window.table.edit_name(2)
+        shoot("en-edit-dark")
+        window.table.setFocus()
+        settle()
         combine_rules()
         shoot("en-advanced-dark")
         window.close()

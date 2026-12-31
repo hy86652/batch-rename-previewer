@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QMessageBox,
     QVBoxLayout,
     QWidget,
@@ -47,6 +48,16 @@ def tell(parent: QWidget | None, title: Text, text: Text) -> None:
     box.setText(str(text))
     box.addButton(tr("button.ok"), QMessageBox.ButtonRole.AcceptRole)
     box.exec()
+
+
+def ask_text(parent: QWidget | None, title: Text, text: Text, accept: Text) -> str:
+    """让用户输入一小段文字；取消时返回空串。"""
+    box = QInputDialog(parent)
+    box.setWindowTitle(str(title))
+    box.setLabelText(str(text))
+    box.setOkButtonText(str(accept))
+    box.setCancelButtonText(tr("button.cancel"))
+    return box.textValue().strip() if box.exec() else ""
 
 
 def confirm_risks(parent: QWidget, plan: Plan, location_warning: Text | None) -> bool:

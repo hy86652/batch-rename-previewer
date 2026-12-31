@@ -21,6 +21,7 @@ from PySide6.QtGui import QAction, QColor, QPainter, QTextCharFormat, QTextLayou
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QLineEdit,
     QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
@@ -28,7 +29,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.executor import Outcome, ResultItem
-from ..core.names import split_name
+from ..core.names import split_name, utf16_length
 from ..core.planner import PlanItem, Status
 from ..i18n import t, tr
 from . import theme
@@ -52,6 +53,7 @@ PREVIEW_HEADERS = ("column.old", "column.new", "column.folder", "column.status")
 UNDO_HEADERS = ("column.now", "column.restored", "column.folder", "column.status")
 OLD, NEW, FOLDER, STATUS = range(4)
 CHECK_WIDTH = 30
+EDIT_WIDTH = 22
 
 
 def status_of(item: Item) -> Status | Outcome:
@@ -60,7 +62,8 @@ def status_of(item: Item) -> Status | Outcome:
 
 def status_text(item: Item) -> str:
     status = status_of(item)
-    text = tr(f"status.{status.value}")
+    manual = isinstance(item, PlanItem) and item.manual and status == Status.READY
+    text = tr("status.manual" if manual else f"status.{status.value}")
     if item.message and status not in (Status.UNCHANGED, Status.EXCLUDED):
         if status == Status.BLOCKED:
             return first_sentence(str(item.message))
@@ -93,6 +96,18 @@ def changed_ranges(old: str, new: str) -> tuple[tuple[int, int], ...]:
     return tuple((start, end) for start, end in ranges if end > start)
 
 
+@lru_cache(maxsize=2048)
+def removed_ranges(old: str, new: str) -> tuple[tuple[int, int], ...]:
+    """只删不加时，旧名称中被删掉的片段；这种改动在新名称里看不出来。"""
+    old_stem, old_ext = split_name(old)
+    new_stem, new_ext = split_name(new)
+    matcher = SequenceMatcher(None, old_stem, new_stem, autojunk=False)
+    changes = [code for code in matcher.get_opcodes() if code[0] != "equal"]
+    if old_ext != new_ext or any(tag != "delete" for tag, *_ in changes):
+        return ()
+    return tuple((a1, a2) for _, a1, a2, _, _ in changes)
+
+
 def first_sentence(text: str) -> str:
     """列表里只放得下原因；怎么解决写在下方的完整说明中。"""
     return re.split(r"。|\. ", text, maxsplit=1)[0].rstrip(".")
@@ -100,6 +115,7 @@ def first_sentence(text: str) -> str:
 
 class ItemModel(QAbstractTableModel):
     check_changed = Signal(object, bool)
+    name_edited = Signal(object, str)  # (文件, 输入的新名称)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -141,6 +157,17 @@ class ItemModel(QAbstractTableModel):
     def item(self, row: int) -> Item:
         return self.items[self._rows[row]]
 
+    def row_of(self, key: tuple[str, str]) -> int | None:
+        rows = range(len(self._rows))
+        return next((r for r in rows if (self.item(r).folder, self.item(r).old_name) == key), None)
+
+    def editable(self, index) -> bool:
+        return (
+            self.checkable
+            and index.column() == NEW
+            and status_of(self.item(index.row())) != Status.EXCLUDED
+        )
+
     def rowCount(self, parent=QModelIndex()) -> int:  # noqa: B008
         return 0 if parent.isValid() else len(self._rows)
 
@@ -170,6 +197,8 @@ class ItemModel(QAbstractTableModel):
             if column == OLD:
                 return item.old_name
             if column == NEW:
+                if role == Qt.ItemDataRole.ToolTipRole and self.editable(index):
+                    return f"{item.new_name}\n{tr('table.edit_tip')}"
                 return item.new_name
             if column == FOLDER:
                 full = role == Qt.ItemDataRole.ToolTipRole
@@ -186,9 +215,14 @@ class ItemModel(QAbstractTableModel):
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
         if self.checkable and index.column() == OLD:
             flags |= Qt.ItemFlag.ItemIsUserCheckable
+        if self.editable(index):
+            flags |= Qt.ItemFlag.ItemIsEditable
         return flags
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole) -> bool:
+        if role == Qt.ItemDataRole.EditRole and self.editable(index):
+            self.name_edited.emit(self.item(index.row()), value)
+            return True
         if role != Qt.ItemDataRole.CheckStateRole or not self.checkable:
             return False
         self.check_changed.emit(
@@ -198,7 +232,35 @@ class ItemModel(QAbstractTableModel):
 
 
 class ItemDelegate(QStyledItemDelegate):
-    """整行选中底色、细分隔线、状态图标，以及新名称中的高亮。"""
+    """整行选中底色、细分隔线、状态图标，以及新名称中的高亮和修改。"""
+
+    edit_requested = Signal(int)
+    advanced = Signal(int, int)  # 编辑时按 Tab：(当前行, 往下或往上)
+
+    def createEditor(self, parent, option, index) -> QLineEdit:
+        editor = QLineEdit(parent)
+        editor.setAccessibleName(tr("column.new"))
+        editor.setProperty("row", index.row())
+        return editor
+
+    def setEditorData(self, editor, index) -> None:
+        editor.setText(index.data())
+
+    def setModelData(self, editor, model, index) -> None:
+        model.setData(index, editor.text(), Qt.ItemDataRole.EditRole)
+
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        editor.setGeometry(option.rect.adjusted(-2, 1, -2, -2))
+
+    def eventFilter(self, editor, event) -> bool:
+        tabs = {Qt.Key.Key_Tab: 1, Qt.Key.Key_Backtab: -1}
+        if event.type() == event.Type.KeyPress and event.key() in tabs:
+            row = editor.property("row")
+            self.commitData.emit(editor)
+            self.closeEditor.emit(editor, self.EndEditHint.NoHint)
+            self.advanced.emit(row, tabs[event.key()])
+            return True
+        return super().eventFilter(editor, event)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         colors = theme.colors
@@ -229,11 +291,20 @@ class ItemDelegate(QStyledItemDelegate):
         ranges: tuple[tuple[int, int], ...] = ()
         if (column == OLD and status == Status.EXCLUDED) or column == FOLDER:
             color = colors.label2
+        elif column == OLD and status in CHANGED:
+            ranges = removed_ranges(item.old_name, item.new_name)
         elif column == NEW:
             if status in CHANGED:
                 ranges = changed_ranges(item.old_name, item.new_name)
             else:
                 color = colors.label2
+            if model.editable(index):
+                if option.state & QStyle.StateFlag.State_MouseOver:
+                    painter.setFont(theme.glyph_font(14))
+                    painter.setPen(QColor(colors.label2))
+                    right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                    painter.drawText(area, right, theme.GLYPHS["edit"])
+                area.setRight(area.right() - EDIT_WIDTH)
         elif column == STATUS:
             glyph, name = STATUS_LOOK[status]
             if status == Status.READY and item.message:  # 扩展名会改变
@@ -244,17 +315,18 @@ class ItemDelegate(QStyledItemDelegate):
                 painter.setPen(QColor(color))
                 painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, theme.GLYPHS[glyph])
                 area.setLeft(area.left() + 23)
-        self._draw_text(painter, option, area, text, color, ranges, column == STATUS)
+        self._draw_text(painter, option, area, text, color, ranges, column)
         painter.restore()
 
     @staticmethod
-    def _draw_text(painter, option, area, text, color, ranges, sentence) -> None:
+    def _draw_text(painter, option, area, text, color, ranges, column) -> None:
         metrics = option.fontMetrics
         painter.setFont(option.font)
         painter.setPen(QColor(color))
         if not ranges or metrics.horizontalAdvance(text) > area.width():
+            sentence = column == STATUS
             mode = Qt.TextElideMode.ElideRight if sentence else Qt.TextElideMode.ElideMiddle
-            if ranges:  # 太长放不下时没法逐字高亮，整体用强调色
+            if ranges and column == NEW:  # 太长放不下时没法逐字高亮，整体用强调色
                 painter.setPen(QColor(theme.colors.accent_text))
             painter.drawText(
                 area,
@@ -263,14 +335,18 @@ class ItemDelegate(QStyledItemDelegate):
             )
             return
         highlight = QTextCharFormat()
-        highlight.setForeground(QColor(theme.colors.accent_text))
-        highlight.setBackground(QColor(theme.colors.accent_tint))
+        if column == OLD:
+            highlight.setForeground(QColor(theme.colors.label2))
+            highlight.setFontStrikeOut(True)
+        else:
+            highlight.setForeground(QColor(theme.colors.accent_text))
+            highlight.setBackground(QColor(theme.colors.accent_tint))
         formats = []
         for start, end in ranges:
             part = QTextLayout.FormatRange()
             # Qt 按 UTF-16 计数，表情符号等占两个单位
-            part.start = len(text[:start].encode("utf-16-le", "surrogatepass")) // 2
-            part.length = len(text[start:end].encode("utf-16-le", "surrogatepass")) // 2
+            part.start = utf16_length(text[:start])
+            part.length = utf16_length(text[start:end])
             part.format = highlight
             formats.append(part)
         layout = QTextLayout(text, option.font)
@@ -284,7 +360,18 @@ class ItemDelegate(QStyledItemDelegate):
         layout.draw(painter, QPointF(area.left(), round(baseline - line.ascent())))
 
     def editorEvent(self, event, model, option, index) -> bool:
-        """点击复选框附近即可切换；空格键由基类处理。"""
+        """点击复选框附近即可切换，点击铅笔开始修改；空格键由基类处理。"""
+        if event.type() == event.Type.MouseButtonRelease and index.column() == NEW:
+            pencil = option.rect.right() - EDIT_WIDTH - 8
+            if (
+                model.editable(index)
+                and event.button() == Qt.MouseButton.LeftButton
+                and not event.modifiers()
+                and event.position().x() > pencil
+            ):
+                self.edit_requested.emit(index.row())
+                return True
+            return False
         if event.type() == event.Type.MouseButtonRelease and index.column() == OLD:
             if not model.checkable or event.button() != Qt.MouseButton.LeftButton:
                 return False
@@ -353,12 +440,19 @@ class CheckHeader(QHeaderView):
 
 class ItemTable(QTableView):
     check_requested = Signal(object, bool)  # (涉及的文件, 是否勾选)
+    reset_requested = Signal(object)  # 放弃这些文件的手动修改
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.items = ItemModel(self)
         self.setModel(self.items)
-        self.setItemDelegate(ItemDelegate(self))
+        delegate = ItemDelegate(self)
+        self.setItemDelegate(delegate)
+        delegate.edit_requested.connect(self.edit_name)
+        delegate.advanced.connect(self._edit_neighbor)
+        self._edit_next: tuple[str, str] | None = None
+        # 什么时候开始修改由下面的方法决定
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.checks = CheckHeader(self)
         self.setHorizontalHeader(self.checks)
         self.checks.toggled.connect(lambda on: self.check_requested.emit(self.items.items, on))
@@ -369,6 +463,7 @@ class ItemTable(QTableView):
         self.setWordWrap(False)
         self.setTabKeyNavigation(False)  # Tab 用来离开列表，方向键用来移动
         self.setMouseTracking(True)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_Hover)
         self.verticalHeader().hide()
         self.verticalHeader().setDefaultSectionSize(36)
         header = self.horizontalHeader()
@@ -379,6 +474,17 @@ class ItemTable(QTableView):
         self._user_resized = False
         self._fitting = False
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        self._edit_action = self._menu_action("table.edit", None)
+        self._edit_action.setShortcut("F2")
+        self._edit_action.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+        self._edit_action.triggered.connect(lambda: self.edit_name(self.currentIndex().row()))
+        self._reset_action = self._menu_action("table.reset", None)
+        self._reset_action.triggered.connect(
+            lambda: self.reset_requested.emit(self._selected_items())
+        )
+        separator = QAction(self)
+        separator.setSeparator(True)
+        self.addAction(separator)
         self._menu_action("table.check_all", lambda: (self.items.items, True))
         self._menu_action("table.check_none", lambda: (self.items.items, False))
         self._only_selected = self._menu_action("table.only_selected", None)
@@ -387,6 +493,7 @@ class ItemTable(QTableView):
         # 由使用者放在列表下方，完整显示所选行的问题，长句子不会被截断
         self.detail = None
         self.selectionModel().currentChanged.connect(self._update_detail)
+        self.selectionModel().selectionChanged.connect(self._update_menu)
         self.items.modelReset.connect(self._update_detail)
         bind(self, self._retranslate)
 
@@ -398,12 +505,56 @@ class ItemTable(QTableView):
         self.addAction(action)
         return action
 
+    def _selected_items(self) -> list[Item]:
+        rows = sorted({index.row() for index in self.selectionModel().selectedRows()})
+        return [self.items.item(row) for row in rows]
+
     def _keep_selected(self) -> None:
-        chosen = {index.row() for index in self.selectionModel().selectedRows()}
-        if chosen:
-            keep = [self.items.item(row) for row in sorted(chosen)]
+        if keep := self._selected_items():
             self.check_requested.emit(self.items.items, False)
             self.check_requested.emit(keep, True)
+
+    # ---- 单独修改一个名称 ----
+
+    def edit_name(self, row: int) -> None:
+        index = self.items.index(row, NEW)
+        if index.isValid() and self.items.editable(index):
+            self.setCurrentIndex(index)
+            self.edit(index)
+            # 与资源管理器一样只选中主名，不会误删扩展名。Qt 打开输入框时会全选，所以放在之后
+            stem = split_name(index.data())[0]
+            self.indexWidget(index).setSelection(0, utf16_length(stem))
+
+    def _edit_neighbor(self, row: int, step: int) -> None:
+        """记住接下来改哪一个，等预览更新后再打开，否则刷新会把输入框关掉。"""
+        if 0 <= row + step < self.items.rowCount():
+            item = self.items.item(row + step)
+            self._edit_next = item.folder, item.old_name
+
+    def finish_editing(self) -> bool:
+        """正在输入时先收下已输入的内容；返回是否真的在输入。"""
+        editing = self.state() == QAbstractItemView.State.EditingState
+        if editing:
+            self.setFocus()  # 输入框失去焦点就会提交
+        return editing
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        super().mouseDoubleClickEvent(event)
+        index = self.indexAt(event.position().toPoint())
+        on_checkbox = index.column() == OLD and event.position().x() < CHECK_WIDTH + 8
+        if event.button() == Qt.MouseButton.LeftButton and index.isValid() and not on_checkbox:
+            self.edit_name(index.row())
+
+    def _update_menu(self) -> None:
+        for action in self.actions():
+            action.setEnabled(self.items.checkable)
+        row = self.currentIndex()
+        self._edit_action.setEnabled(
+            row.isValid() and self.items.editable(self.items.index(row.row(), NEW))
+        )
+        self._reset_action.setEnabled(
+            self.items.checkable and any(item.manual for item in self._selected_items())
+        )
 
     def _retranslate(self) -> None:
         self.setAccessibleName(tr("table.name"))
@@ -418,8 +569,7 @@ class ItemTable(QTableView):
         self.items.show(items, **options)
         self.setCurrentIndex(self.items.index(current.row(), current.column()))
         self.verticalScrollBar().setValue(scroll)
-        for action in self.actions():
-            action.setEnabled(self.items.checkable)
+        self._update_menu()
         excluded = sum(status_of(item) == Status.EXCLUDED for item in items)
         if not self.items.checkable:
             self.checks.set_state(None)
@@ -429,6 +579,9 @@ class ItemTable(QTableView):
             self.checks.set_state(Qt.CheckState.Unchecked)
         else:
             self.checks.set_state(Qt.CheckState.PartiallyChecked)
+        key, self._edit_next = self._edit_next, None
+        if key and (row := self.items.row_of(key)) is not None:
+            self.edit_name(row)
 
     def show_folders(self, visible: bool) -> None:
         if self.isColumnHidden(FOLDER) == visible:

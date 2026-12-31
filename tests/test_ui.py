@@ -29,16 +29,19 @@ from rename_previewer.core.rules import (
     AddText,
     CaseStyle,
     ChangeCase,
+    DateSource,
+    Position,
+    RemoveBrackets,
     RemoveChars,
     ReplaceText,
     Scope,
     presets,
 )
 from rename_previewer.core.scanner import FilterMode, SortMode
-from rename_previewer.ui import dialogs, main_window, theme
+from rename_previewer.ui import dialogs, main_window, rule_panel, theme
 from rename_previewer.ui.main_window import MainWindow, Page
 from rename_previewer.ui.rule_panel import RuleCard
-from rename_previewer.ui.table import FOLDER, STATUS, changed_ranges
+from rename_previewer.ui.table import FOLDER, STATUS, changed_ranges, removed_ranges
 
 
 @pytest.fixture(scope="session")
@@ -182,6 +185,8 @@ def test_picked_files_can_be_renamed_again(window, folder):
         ("replace", {"find": "a"}, " b.TXT"),
         ("number", {}, "01_a b.TXT"),
         ("date", {}, "2001-09-09_a b.TXT"),
+        ("remove", {"removed_text": " b"}, "a.TXT"),
+        ("remove", {}, "a b.TXT"),
         ("case", {}, "a b.TXT"),
         ("text", {}, "a b.TXT"),
     ],
@@ -406,7 +411,7 @@ def test_problems_are_explained_and_can_be_shown_alone(advanced, folder):
     advanced.problem_toggle.click()
     assert advanced.table.items.rowCount() == 2
     advanced.table.selectRow(0)
-    assert "可以添加编号来区分" in advanced.table.detail.text()
+    assert "重名自动加序号" in advanced.table.detail.text()
     # 问题解决后自动回到全部
     advanced.rules.clear()
     wait(lambda: settled(advanced))
@@ -715,3 +720,256 @@ def test_default_button_of_confirmation_is_the_safe_one(app, monkeypatch):
 
     monkeypatch.setattr(QMessageBox, "exec", lambda self: self.defaultButton().click())
     assert dialogs.ask(None, "t", "x", "y", "执行", "返回") is False
+
+
+# ---- 单独修改一个名称 ----
+
+NEW = 1
+
+
+def editor(window):
+    return window.table.indexWidget(window.table.currentIndex())
+
+
+def editing(window):
+    return window.table.state() == window.table.State.EditingState
+
+
+def press(window, key):
+    box = editor(window)
+    QTest.keyClick(box, key)
+    # 回车由 Qt 排队提交，要先等输入框真的关上
+    wait(lambda: editor(window) is not box)
+    wait(lambda: settled(window))
+
+
+def type_name(window, row, text, key=Qt.Key.Key_Return):
+    """双击新名称，像资源管理器那样直接输入。"""
+    table = window.table
+    if not editing(window):
+        spot = table.visualRect(table.items.index(row, NEW)).center()
+        QTest.mouseDClick(table.viewport(), Qt.MouseButton.LeftButton, pos=spot)
+    assert editing(window)
+    QTest.keyClicks(editor(window), text)
+    if key:
+        press(window, key)
+
+
+def test_edit_one_name(window, folder, monkeypatch):
+    make(folder, "a.jpg", "b.jpg", "c.jpg")
+    load(window, folder)
+    window.simple.inputs["name"]["name"].setText("trip")
+    wait(lambda: settled(window))
+    type_name(window, 1, "cover")  # 只选中主名，扩展名还在
+    assert names(window) == ["trip 01.jpg", "cover.jpg", "trip 03.jpg"]
+    assert cell(window, 1, STATUS) == "将改名（手动修改）"
+    window.simple.inputs["name"]["name"].setText("x")  # 继续调整规则也不会冲掉
+    assert names(window) == ["x 01.jpg", "cover.jpg", "x 03.jpg"]
+    run(window)
+    assert contents(folder) == {"x 01.jpg": "a.jpg", "cover.jpg": "b.jpg", "x 03.jpg": "c.jpg"}
+    assert window.manual == {}
+    accept_undo(monkeypatch)
+    window.undo_latest()
+    wait(lambda: settled(window))
+    assert set(contents(folder)) == {"a.jpg", "b.jpg", "c.jpg"}
+
+
+def test_names_can_be_typed_without_any_rule(window, folder):
+    make(folder, "a.jpg", "b.jpg", "c.jpg")
+    load(window, folder)
+    type_name(window, 0, "one", Qt.Key.Key_Tab)
+    wait(lambda: editing(window))  # Tab 接着改下一个
+    type_name(window, 1, "two", Qt.Key.Key_Tab)
+    wait(lambda: editing(window))
+    press(window, Qt.Key.Key_Escape)
+    assert names(window) == ["one.jpg", "two.jpg", "c.jpg"]
+    assert window.run_button.text() == "改名 2 个文件"
+
+
+def test_edit_can_be_reset(window, folder):
+    make(folder, "a.jpg", "b.jpg")
+    load(window, folder)
+    window.simple.tasks.set_value("number")
+    wait(lambda: settled(window))
+    table = window.table
+    table.selectRow(0)
+    assert not table._reset_action.isEnabled()
+    table._edit_action.trigger()
+    type_name(window, 0, "x")
+    assert names(window) == ["x.jpg", "02_b.jpg"] and table._reset_action.isEnabled()
+    table._reset_action.trigger()
+    assert names(window) == ["01_a.jpg", "02_b.jpg"]
+    # 清空也等于交还给规则；原样按回车不算修改
+    type_name(window, 0, "x")
+    table.edit_name(0)
+    editor(window).clear()
+    press(window, Qt.Key.Key_Return)
+    assert names(window) == ["01_a.jpg", "02_b.jpg"]
+    type_name(window, 0, "")
+    assert window.manual == {}
+
+
+def test_ctrl_enter_while_typing_does_not_rename_yet(window, folder):
+    make(folder, "a.jpg")
+    load(window, folder)
+    type_name(window, 0, "x", key=None)
+    window.rename()
+    wait(lambda: settled(window))
+    assert names(window) == ["x.jpg"] and set(contents(folder)) == {"a.jpg"}
+
+
+@pytest.mark.parametrize(("text", "renamed"), [("x", True), ("a/b", False)])
+def test_clicking_rename_while_typing(window, folder, text, renamed):
+    """一次点击就够；但刚输入的名称有问题时先停下来。"""
+    make(folder, "a.jpg", "b.jpg")
+    load(window, folder)
+    window.simple.tasks.set_value("number")
+    wait(lambda: settled(window))
+    type_name(window, 0, text, key=None)
+    window.table.setFocus()  # 真实点击会先让输入框失去焦点
+    QTest.mousePress(window.run_button, Qt.MouseButton.LeftButton)
+    wait(lambda: not window._refresh_timer.isActive())
+    QTest.mouseRelease(window.run_button, Qt.MouseButton.LeftButton)
+    wait(lambda: settled(window))
+    assert (window.result is not None) == renamed
+    assert ("x.jpg" in contents(folder)) == renamed
+    if not renamed:
+        assert set(contents(folder)) == {"a.jpg", "b.jpg"}
+
+
+def test_results_and_unchecked_files_cannot_be_edited(window, folder):
+    make(folder, "a.jpg", "b.jpg")
+    load(window, folder)
+    window._set_checked([window.plan.items[0]], False)
+    wait(lambda: settled(window))
+    window.table.edit_name(0)
+    assert not editing(window)
+    type_name(window, 1, "x")
+    run(window)
+    window.table.edit_name(0)
+    assert not editing(window)
+
+
+# ---- 删除、重名、拍摄时间 ----
+
+
+def test_removing_shows_only_the_needed_field(window, folder):
+    make(folder, "图 (1).jpg", "图 (2).jpg")
+    load(window, folder)
+    window.simple.tasks.set_value("remove")
+    inputs = window.simple.inputs["remove"]
+    assert inputs["removed_text"].isVisible() and not inputs["count"].isVisible()
+    inputs["removal"].set_value("start")
+    assert not inputs["removed_text"].isVisible() and inputs["count"].isVisible()
+    assert names(window) == [" (1).jpg", " (2).jpg"]
+    inputs["removal"].set_value("end")
+    assert names(window) == ["图 (1.jpg", "图 (2.jpg"]
+    inputs["removal"].set_value("brackets")
+    assert not inputs["removed_text"].isVisible() and not inputs["count"].isVisible()
+    assert names(window) == ["图.jpg", "图.jpg"]
+    # 简单模式里也能解决重名
+    assert window.number_clashes.isVisible()
+    window.number_clashes.click()
+    assert names(window) == ["图.jpg", "图 (2).jpg"]
+    assert window.number_clashes.isVisible() and not window.problems.isVisible()
+    run(window)
+    assert contents(folder) == {"图.jpg": "图 (1).jpg", "图 (2).jpg": "图 (2).jpg"}
+    assert not window.number_clashes.isChecked() and not window.number_clashes.isVisible()
+
+
+def test_photo_dates_are_read_only_when_needed(window, folder, monkeypatch):
+    make(folder, "a.jpg", "b.txt")
+    opened = []
+
+    def fake(where, name):
+        opened.append(name)
+        return datetime(2024, 5, 1) if name == "a.jpg" else None
+
+    monkeypatch.setattr(main_window, "taken_time", fake)
+    load(window, folder)
+    window.simple.tasks.set_value("date")
+    wait(lambda: settled(window))
+    assert opened == []
+    window.simple.inputs["date"]["date_source"].set_value(DateSource.TAKEN)
+    assert names(window) == ["2024-05-01_a.jpg", "b.txt"]
+    assert "没有拍摄时间" in cell(window, 1, STATUS)
+    window.simple.inputs["date"]["position"].set_value(Position.END)
+    assert names(window)[0] == "a_2024-05-01.jpg"
+    assert opened == ["a.jpg", "b.txt"]  # 读过的不再重复读
+
+
+def test_reading_photo_dates_can_be_stopped(window, folder, monkeypatch):
+    make(folder, *(f"{i}.jpg" for i in range(200)))
+    monkeypatch.setattr(main_window, "taken_time", lambda *_: time.sleep(0.02))
+    load(window, folder)
+    window.simple.tasks.set_value("date")
+    window.simple.inputs["date"]["date_source"].set_value(DateSource.TAKEN)
+    wait(lambda: window.pages.currentIndex() == Page.BUSY)
+    assert "拍摄时间" in window.busy_label.text() and not window.run_button.isEnabled()
+    window.stop_button.click()
+    wait(lambda: not window._scanning)
+    assert window.pages.currentIndex() == Page.MESSAGE
+    # 换一件不需要读照片的事就能继续
+    window.simple.tasks.set_value("number")
+    wait(lambda: settled(window))
+    assert window.pages.currentIndex() == Page.TABLE and len(window.plan.ready) == 200
+
+
+# ---- 常用方案 ----
+
+
+def preset(window, text):
+    window.rules._fill_preset_menu()
+    actions = {a.text(): a for a in window.rules.preset_button.menu().actions()}
+    return actions.get(text)
+
+
+def test_save_and_reuse_a_preset(advanced, folder, monkeypatch):
+    make(folder, "a")
+    load(advanced, folder)
+    assert not preset(advanced, "保存当前规则…").isEnabled()
+    advanced.rules.add_rules([AddText(text="x"), AddNumber(digits=2)])
+    expected = names(advanced)
+    monkeypatch.setattr(rule_panel, "ask_text", lambda *_: "照片 & 视频")
+    preset(advanced, "保存当前规则…").trigger()
+    assert "照片 & 视频" in advanced.message_bar.title.text()
+    advanced.rules.clear()
+    advanced.rules.add_rules([RemoveChars()])
+    preset(advanced, "照片 && 视频").trigger()  # 换成方案里的规则，而不是叠加
+    assert len(advanced.rules.cards) == 2 and names(advanced) == expected
+
+    # 同名时先问；不同意就保持原样
+    advanced.rules.clear()
+    advanced.rules.add_rules([ChangeCase()])
+    seen = []
+    monkeypatch.setattr(rule_panel, "ask", lambda *a: seen.append(a) or False)
+    advanced.rules.save_recipe()
+    assert seen and len(advanced.rules.recipes.load()["照片 & 视频"]) == 2
+    advanced.rules.delete_recipe("照片 & 视频")
+    assert preset(advanced, "照片 && 视频") is None
+
+
+def test_damaged_presets_are_reported(advanced, folder, monkeypatch):
+    make(folder, "a")
+    load(advanced, folder)
+    path = advanced.rules.recipes.path
+    path.write_text("{", encoding="utf-8")
+    advanced.rules.add_rules([RemoveBrackets()])
+    monkeypatch.setattr(rule_panel, "ask_text", lambda *_: "x")
+    advanced.rules.save_recipe()
+    assert advanced.message_bar.title.text() == "无法更新方案"
+    assert path.read_text(encoding="utf-8") == "{"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "removed"),
+    [
+        ("图 (1).jpg", "图.jpg", [" (1)"]),
+        ("[组] 第1集 [HD].mkv", "第1集.mkv", ["[组] ", " [HD]"]),
+        ("abc.jpg", "bc.jpg", ["a"]),
+        ("abc.jpg", "xbc.jpg", []),
+        ("a b.jpg", "ab.png", []),
+    ],
+)
+def test_removed_parts_are_marked_on_the_old_name(old, new, removed):
+    assert [old[start:end] for start, end in removed_ranges(old, new)] == removed

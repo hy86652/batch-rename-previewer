@@ -19,7 +19,7 @@ def system_path(path: str) -> str:
     return "\\\\?\\" + path
 
 
-def _join(folder: str, name: str) -> str:
+def item_path(folder: str, name: str) -> str:
     # 先处理文件夹再拼接：abspath 会吃掉文件名结尾的点和空格
     return os.path.join(system_path(folder), name)
 
@@ -33,7 +33,7 @@ def rename_no_replace(folder: str, old: str, new: str) -> None:
     """在同一文件夹内改名；目标已存在时抛出错误，绝不覆盖。"""
     if not (is_plain_name(old) and is_plain_name(new)):
         raise OSError(errno.EINVAL, "not a plain name")
-    source, target = _join(folder, old), _join(folder, new)
+    source, target = item_path(folder, old), item_path(folder, new)
     if sys.platform != "win32" and os.path.lexists(target) and not os.path.samefile(source, target):
         # Windows 的 os.rename 自带“不覆盖”；其他系统会静默覆盖，需要先查
         raise FileExistsError(errno.EEXIST, "target exists", target)

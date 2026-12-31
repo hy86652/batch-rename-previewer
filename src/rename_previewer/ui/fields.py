@@ -20,7 +20,17 @@ CASES = (
     (t("case.title"), CaseStyle.TITLE),
     (t("case.sentence"), CaseStyle.SENTENCE),
 )
-SOURCES = ((t("date.modified"), DateSource.MODIFIED), (t("date.now"), DateSource.NOW))
+SOURCES = (
+    (t("date.modified"), DateSource.MODIFIED),
+    (t("date.taken"), DateSource.TAKEN),
+    (t("date.now"), DateSource.NOW),
+)
+REMOVALS = (
+    (t("removal.text"), "text"),
+    (t("removal.start"), "start"),
+    (t("removal.end"), "end"),
+    (t("removal.brackets"), "brackets"),
+)
 SORTS = (
     (t("sort.name"), SortMode.NAME),
     (t("sort.oldest"), SortMode.OLDEST),

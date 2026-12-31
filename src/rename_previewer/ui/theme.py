@@ -163,6 +163,7 @@ GLYPHS = {
     "good": "\ue73e",
     "warn": "\ue7ba",
     "bad": "\uea39",
+    "edit": "\ue70f",
 }
 
 

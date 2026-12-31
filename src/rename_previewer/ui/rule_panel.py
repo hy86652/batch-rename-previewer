@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, Signal
@@ -11,18 +11,20 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QMenu,
-    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from ..core.errors import explain
+from ..core.recipes import RecipesDamaged, RecipeStore
 from ..core.rules import (
     RULE_TYPES,
     AddDate,
     AddNumber,
     AddText,
     ChangeCase,
+    RemoveBrackets,
     RemoveChars,
     ReplaceText,
     Rule,
@@ -30,6 +32,7 @@ from ..core.rules import (
     presets,
 )
 from ..i18n import Text, t, tr
+from .dialogs import ask, ask_text
 from .fields import CASES, POSITIONS, SCOPES, SOURCES, date_formats
 from .theme import bind
 from .widgets import (
@@ -61,6 +64,8 @@ def _fields(rule: Rule) -> list[tuple[str, str, QWidget]]:
                 ("count", "field.count", Spin(0, 255, rule.count)),
                 ("position", "field.position", Segments(POSITIONS, rule.position)),
             ]
+        case RemoveBrackets():
+            return []
         case ReplaceText():
             return [
                 ("find", "field.find", line_edit(rule.find)),
@@ -100,6 +105,10 @@ def _space_note(rule: Rule) -> Text | None:
     if isinstance(rule, ReplaceText) and rule.find and not rule.find.strip(" "):
         return t("hint.spaces", n=len(rule.find))
     return None
+
+
+def _menu_text(name: str) -> str:
+    return name.replace("&", "&&")  # 菜单会把单个 & 当成快捷键标记
 
 
 class RuleCard(QFrame):
@@ -175,9 +184,11 @@ class RuleCard(QFrame):
 
 class RulePanel(QFrame):
     changed = Signal()
+    notice = Signal(str, object, object)  # (种类, 标题, 说明)
 
-    def __init__(self) -> None:
+    def __init__(self, recipes: RecipeStore) -> None:
         super().__init__()
+        self.recipes = recipes
         self.setObjectName("card")
         self.cards: list[RuleCard] = []
 
@@ -188,10 +199,14 @@ class RulePanel(QFrame):
 
         self.add_button = MenuButton("rules.add")
         self.preset_button = MenuButton("rules.presets")
-        self._add_menu(
-            self.add_button, lambda: [(kind.title, kind) for kind in RULE_TYPES], lambda k: k()
-        )
-        self._add_menu(self.preset_button, presets, lambda rule: rule)
+        for owner, fill in (
+            (self.add_button, self._fill_add_menu),
+            (self.preset_button, self._fill_preset_menu),
+        ):
+            menu = QMenu(owner)
+            owner.setMenu(menu)
+            menu.aboutToShow.connect(fill)
+            bind(menu, fill)
         buttons = QHBoxLayout()
         buttons.addWidget(self.add_button, 1)
         buttons.addWidget(self.preset_button, 1)
@@ -219,16 +234,67 @@ class RulePanel(QFrame):
         layout.addWidget(self.scroll, 1)
         self._renumber()
 
-    def _add_menu(self, owner: QPushButton, options, build) -> None:
-        menu = QMenu(owner)
+    def _fill_add_menu(self) -> None:
+        menu = self.add_button.menu()
+        menu.clear()
+        for kind in RULE_TYPES:
+            menu.addAction(str(kind.title), lambda kind=kind: self.add_rules([kind()]))
 
-        def fill() -> None:
-            menu.clear()
-            for title, option in options():
-                menu.addAction(str(title), lambda o=option: self.add_rules([build(o)]))
+    def _fill_preset_menu(self) -> None:
+        menu = self.preset_button.menu()
+        menu.clear()
+        for title, rule in presets():
+            menu.addAction(str(title), lambda rule=rule: self.add_rules([rule]))
+        menu.addSeparator()
+        try:
+            saved = self.recipes.load()
+        except (OSError, RecipesDamaged):
+            saved = {}  # 保存时会说明原因
+        for name, rules in saved.items():
+            menu.addAction(_menu_text(name), lambda rules=rules: self.replace_rules(rules))
+        menu.addSeparator()
+        menu.addAction(tr("recipe.save"), self.save_recipe).setEnabled(bool(self.cards))
+        if saved:
+            removal = menu.addMenu(tr("recipe.delete"))
+            for name in saved:
+                removal.addAction(_menu_text(name), lambda name=name: self.delete_recipe(name))
 
-        bind(menu, fill)
-        owner.setMenu(menu)
+    def save_recipe(self) -> None:
+        name = ask_text(self, t("recipe.title"), t("recipe.name"), t("recipe.accept"))
+        if not name:
+            return
+
+        def save() -> bool:
+            if name in self.recipes.load() and not ask(
+                self,
+                t("recipe.title"),
+                t("recipe.replace", name=name),
+                t("recipe.replace_detail"),
+                t("recipe.replace_accept"),
+                t("button.cancel"),
+            ):
+                return False
+            self.recipes.save(name, self.rules())
+            return True
+
+        self._update_recipes(save, t("recipe.saved", name=name), t("recipe.saved_text"))
+
+    def delete_recipe(self, name: str) -> None:
+        def delete() -> bool:
+            self.recipes.delete(name)
+            return True
+
+        self._update_recipes(delete, t("recipe.deleted", name=name), "")
+
+    def _update_recipes(self, action: Callable[[], bool], title: Text, text: Text | str) -> None:
+        try:
+            if action():
+                self.notice.emit("good", title, text)
+        except RecipesDamaged:
+            path = self.recipes.path
+            self.notice.emit("warn", t("recipe.failed"), t("recipe.damaged", path=path))
+        except OSError as error:
+            self.notice.emit("warn", t("recipe.failed"), explain(error))
 
     def rules(self) -> list[Rule]:
         return [card.rule() for card in self.cards]
@@ -243,6 +309,12 @@ class RulePanel(QFrame):
             self._list.insertWidget(self._list.count() - 1, card)
         self._renumber()
         self.changed.emit()
+
+    def replace_rules(self, rules: Sequence[Rule]) -> None:
+        self.blockSignals(True)
+        self.clear()
+        self.blockSignals(False)
+        self.add_rules(rules)
 
     def clear(self) -> None:
         for card in self.cards:
